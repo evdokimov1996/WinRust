@@ -110,7 +110,7 @@ pub(super) fn is_bar(w: HWND) -> bool {
     BARS.with_borrow(|b| b.iter().any(|&(h, _)| h == w))
 }
 
-fn rect([left, top, right, bottom]: [i32; 4]) -> RECT {
+pub(crate) fn rect([left, top, right, bottom]: [i32; 4]) -> RECT {
     RECT { left, top, right, bottom }
 }
 
