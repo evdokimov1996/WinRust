@@ -134,6 +134,9 @@ impl App {
         // шапка
         let sort = ui.sort_of(page);
         for (i, c) in cols.iter().enumerate() {
+            if i > 0 && xs[i + 1] <= xs[i] {
+                continue; // скрытая колонка
+            }
             let cell = R::new(xs[i], lay.header.t, xs[i + 1], lay.header.b);
             let mut fill = None;
             if let Some(m) = c.metric {
@@ -206,6 +209,9 @@ impl App {
             let base = if selected { th.sel } else if hovered { th.hover } else { th.bg };
             g.fill(R::new(area.l, y, xs[cols.len()].min(area.r), y + row_h), base);
             for (ci, c) in cols.iter().enumerate() {
+                if ci > 0 && xs[ci + 1] <= xs[ci] {
+                    continue; // скрытая колонка
+                }
                 let cell = R::new(xs[ci], y, xs[ci + 1], y + row_h);
                 let mut tc = th.text;
                 if let Some(Some((v, scale))) = row.heat.get(ci) {

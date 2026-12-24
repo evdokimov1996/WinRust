@@ -155,6 +155,8 @@ pub enum Act {
     RefreshNow,
     SetSpeed(u8),
     CopyPerf,
+    /// Показать или скрыть колонку таблицы на текущей странице.
+    ToggleColumn(usize),
 }
 
 /// `Ui::last_click` key of a click on the Performance graph (double-click there toggles the graph summary view).
@@ -203,10 +205,18 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
-/// Ширина колонки: заданная перетаскиванием границы или по умолчанию (0 — «всё оставшееся место»).
+/// Можно ли скрыть колонку: имя строки и гибкая колонка (она занимает остаток места) видны всегда.
+fn can_hide(cols: &[Col], i: usize) -> bool {
+    i > 0 && cols.get(i).is_some_and(|c| c.w != 0.0)
+}
+
+/// Ширина колонки: 0 у скрытой, иначе заданная перетаскиванием границы или по умолчанию (0 — «всё оставшееся место»).
 pub fn col_width(cfg: &store::Settings, page: Page, i: usize, default: f64) -> f64 {
     if default == 0.0 {
         return 0.0; // гибкая колонка всегда занимает остаток — её ширину не запоминаем
+    }
+    if i > 0 && cfg.hidden.contains(&(page as usize, i)) {
+        return 0.0;
     }
     cfg.colw.get(&(page as usize)).and_then(|v| v.get(i)).copied().filter(|w| *w > 0.0).map_or(default, |w| w.clamp(COL_MIN, COL_MAX))
 }
@@ -556,8 +566,8 @@ impl App {
                     // сначала границы колонок: попасть в них должно быть проще, чем в заголовок (сортировку)
                     let tol = (5.0 * self.scale) as i32;
                     for i in 1..lay.col_x.len() {
-                        if cols[i - 1].w == 0.0 {
-                            continue; // гибкая колонка занимает остаток — тянуть её границу нечего
+                        if cols[i - 1].w == 0.0 || lay.col_x[i] == lay.col_x[i - 1] {
+                            continue; // гибкая колонка занимает остаток, скрытой нет на экране — тянуть нечего
                         }
                         if (x - lay.col_x[i]).abs() <= tol {
                             return Hit::ColResize(i);
@@ -858,6 +868,14 @@ impl App {
                 if let Some(a) = self.show_menu(hwnd, &items, px, py) {
                     self.do_act(a);
                 }
+            }
+            return;
+        }
+        if matches!(hit, Hit::Header(_) | Hit::ColResize(_)) {
+            let items = self.header_menu();
+            let (px, py) = self.to_screen(hwnd, x, y);
+            if let Some(a) = self.show_menu(hwnd, &items, px, py) {
+                self.do_act(a);
             }
             return;
         }
@@ -1178,6 +1196,14 @@ impl App {
         ui.sel.as_ref().and_then(|k| ui.rows.iter().find(|r| &r.key == k).cloned())
     }
 
+    /// Правая кнопка по шапке таблицы: какие колонки показывать.
+    fn header_menu(&self) -> Vec<MI> {
+        let page = self.ui.borrow().page;
+        let d = self.data.borrow();
+        let cols = columns(page);
+        (0..cols.len()).filter(|&i| can_hide(&cols, i)).map(|i| MI::Check(cols[i].title, Act::ToggleColumn(i), !d.cfg.hidden.contains(&(page as usize, i)))).collect()
+    }
+
     fn row_menu(&self) -> Vec<MI> {
         let page = self.ui.borrow().page;
         match page {
@@ -1438,6 +1464,16 @@ impl App {
                 self.apply_speed();
                 self.save_settings();
                 return;
+            }
+            Act::ToggleColumn(i) => {
+                let page = self.ui.borrow().page as usize;
+                let mut d = self.data.borrow_mut();
+                if !d.cfg.hidden.remove(&(page, i)) {
+                    d.cfg.hidden.insert((page, i));
+                }
+                drop(d);
+                self.save_settings();
+                return self.invalidate();
             }
             Act::CopyPerf => {
                 let text = self.perf_text();
@@ -1948,6 +1984,20 @@ fn save_csv_as(owner: windows_sys::Win32::Foundation::HWND, dir: &std::path::Pat
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hidden_column_takes_no_room_and_name_cannot_be_hidden() {
+        let cols = super::columns(super::Page::Processes);
+        let mut cfg = super::store::Settings::default();
+        let page = super::Page::Processes;
+        assert!(super::col_width(&cfg, page, 1, cols[1].w) > 0.0);
+        cfg.hidden.insert((page as usize, 0));
+        cfg.hidden.insert((page as usize, 1));
+        assert_eq!(super::col_width(&cfg, page, 1, cols[1].w), 0.0);
+        assert!(super::col_width(&cfg, page, 0, cols[0].w) > 0.0);
+        assert!(super::col_width(&cfg, page, 2, cols[2].w) > 0.0);
+        assert!(!super::can_hide(&cols, 0) && super::can_hide(&cols, 1));
+    }
+
     #[test]
     fn update_speed_matches_the_windows_choices() {
         use super::App;

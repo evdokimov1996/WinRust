@@ -1,5 +1,5 @@
 //! Настройки, правила и история в %APPDATA%\rtaskmgr (обычные текстовые файлы).
-use std::{collections::HashMap, fs, io::Write, path::PathBuf};
+use std::{collections::{BTreeSet, HashMap}, fs, io::Write, path::PathBuf};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum RuleAct {
@@ -68,12 +68,14 @@ pub struct Settings {
     /// Ширины колонок, заданные перетаскиванием: номер страницы → ширины по колонкам (логические px).
     /// Нет записи или 0 — ширина по умолчанию из `columns()`.
     pub colw: HashMap<usize, Vec<f64>>,
+    /// Скрытые колонки (страница, колонка): правая кнопка по шапке таблицы.
+    pub hidden: BTreeSet<(usize, usize)>,
     pub rules: Vec<Rule>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { view: 0, sort: 2, desc: true, pos: (150, 60), size: (1000, 740), to_tray: false, tray_asked: false, theme: 2, etw: true, gpu_temp_always: false, cpu_graph: 0, kernel_times: false, summary: false, speed: 1, colw: HashMap::new(), rules: vec![] }
+        Self { view: 0, sort: 2, desc: true, pos: (150, 60), size: (1000, 740), to_tray: false, tray_asked: false, theme: 2, etw: true, gpu_temp_always: false, cpu_graph: 0, kernel_times: false, summary: false, speed: 1, colw: HashMap::new(), hidden: BTreeSet::new(), rules: vec![] }
     }
 }
 
@@ -100,6 +102,9 @@ pub fn render(s: &Settings) -> String {
     }
     let mut pages: Vec<usize> = s.colw.keys().copied().collect();
     pages.sort_unstable();
+    for (p, i) in &s.hidden {
+        t += &format!("colhide={p}:{i}\n");
+    }
     for p in pages {
         let ws: Vec<String> = s.colw[&p].iter().map(|w| format!("{w:.0}")).collect();
         t += &format!("colw={p}:{}\n", ws.join(","));
@@ -128,6 +133,11 @@ pub fn parse(text: &str) -> Settings {
             "kerneltimes" => s.kernel_times = v == "1",
             "summary" => s.summary = v == "1",
             "speed" => s.speed = v.parse().unwrap_or(1).min(3),
+            "colhide" => {
+                if let Some((p, i)) = v.split_once(':').and_then(|(p, i)| Some((p.parse().ok()?, i.parse().ok()?))) {
+                    s.hidden.insert((p, i));
+                }
+            }
             "colw" => {
                 // «страница:ширина,ширина,...»
                 if let Some((p, ws)) = v.split_once(':') {
@@ -280,6 +290,14 @@ mod tests {
         s.colw.insert(0, vec![300.0, 120.0, 0.0]);
         s.colw.insert(3, vec![90.0]);
         assert_eq!(parse(&render(&s)), s);
+    }
+
+    #[test]
+    fn hidden_columns_survive_persistence() {
+        let s = parse("colhide=0:1\ncolhide=0:7\ncolhide=bad\ncolhide=1:x");
+        assert_eq!(s.hidden.iter().copied().collect::<Vec<_>>(), [(0, 1), (0, 7)]);
+        assert_eq!(parse(&render(&s)).hidden, s.hidden);
+        assert!(parse("").hidden.is_empty());
     }
 
     #[test]

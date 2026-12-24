@@ -30,12 +30,29 @@ unsafe extern "system" {
     fn CreateDXGIFactory1(riid: *const Guid, out: *mut *mut c_void) -> i32;
 }
 
-#[link(name = "gdi32")]
-unsafe extern "system" {
-    fn D3DKMTOpenAdapterFromLuid(p: *mut OpenFromLuid) -> i32;
-    fn D3DKMTQueryAdapterInfo(p: *mut QueryInfo) -> i32;
-    fn D3DKMTCloseAdapter(p: *mut u32) -> i32;
+/// A D3DKMT* function of gdi32, looked up at run time: the GNU import library of dxgi claims some of these names too, and
+/// Windows 10 has them only in gdi32, so an exe linked that way does not start at all.
+fn d3dkmt(name: &std::ffi::CStr) -> usize {
+    use winapi::um::libloaderapi::{GetProcAddress, LoadLibraryW};
+    let dll: Vec<u16> = "gdi32.dll\0".encode_utf16().collect();
+    unsafe { GetProcAddress(LoadLibraryW(dll.as_ptr()), name.as_ptr()) as usize }
 }
+
+macro_rules! d3dkmt_fn {
+    ($name:ident, $cname:literal, $arg:ty) => {
+        #[allow(non_snake_case)]
+        unsafe fn $name(p: *mut $arg) -> i32 {
+            static F: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            match *F.get_or_init(|| d3dkmt($cname)) {
+                0 => -1, // no such function: the same as a refusal of the driver
+                f => unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(*mut $arg) -> i32>(f)(p) },
+            }
+        }
+    };
+}
+d3dkmt_fn!(D3DKMTOpenAdapterFromLuid, c"D3DKMTOpenAdapterFromLuid", OpenFromLuid);
+d3dkmt_fn!(D3DKMTQueryAdapterInfo, c"D3DKMTQueryAdapterInfo", QueryInfo);
+d3dkmt_fn!(D3DKMTCloseAdapter, c"D3DKMTCloseAdapter", u32);
 
 #[repr(C)]
 struct OpenFromLuid {
