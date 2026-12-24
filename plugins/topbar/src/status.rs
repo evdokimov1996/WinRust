@@ -38,7 +38,24 @@ pub(crate) unsafe fn endpoint() -> Option<IAudioEndpointVolume> {
 }
 
 pub(crate) unsafe fn read_volume() {
-    let v = endpoint().and_then(|e| Some(((e.GetMasterVolumeLevelScalar().ok()? * 100.0).round() as i32, e.GetMute().ok()?.as_bool())));
+    read_volume_of(endpoint());
+}
+
+/// The once-a-second look: asking Windows which device is the default one costs far more than its level, so that is
+/// asked every fifth time only. A device that is gone fails the level and is looked up at once.
+pub(crate) unsafe fn poll_volume(tick: u32) {
+    let known = EP.with_borrow(Clone::clone);
+    match known {
+        Some(e) if !tick.is_multiple_of(5) => {
+            read_volume_of(Some(e));
+            if VOL.get().0 < 0 { read_volume(); }
+        }
+        _ => read_volume(),
+    }
+}
+
+unsafe fn read_volume_of(e: Option<IAudioEndpointVolume>) {
+    let v = e.and_then(|e| Some(((e.GetMasterVolumeLevelScalar().ok()? * 100.0).round() as i32, e.GetMute().ok()?.as_bool())));
     if v.is_none() {
         EP.set(None); // device gone: look the endpoint up again next time
     }

@@ -20,7 +20,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows::Win32::Graphics::Direct2D::{
     D2D1_DRAW_TEXT_OPTIONS, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE,
     D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory,
     ID2D1SolidColorBrush,
 };
@@ -38,7 +38,9 @@ use windows::Win32::Graphics::Gdi::HDC as WHDC;
 use windows::core::{PCWSTR, w};
 use windows_sys::Win32::Foundation::RECT;
 use windows_sys::Win32::Graphics::Gdi::{
-    DT_CALCRECT, DrawTextW, GetCurrentObject, GetObjectW, HDC, LOGFONTW, OBJ_FONT, SetTextColor,
+    AC_SRC_ALPHA, AC_SRC_OVER, AlphaBlend, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, CreateCompatibleDC,
+    CreateDIBSection, DIB_RGB_COLORS, DT_CALCRECT, DeleteDC, DeleteObject, DrawTextW, GetCurrentObject, GetObjectW,
+    HBITMAP, HDC, HGDIOBJ, LOGFONTW, OBJ_FONT, SelectObject, SetTextColor,
 };
 use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 
@@ -165,7 +167,9 @@ impl Engine {
         grayscale: bool,
     ) -> Option<(ID2D1DCRenderTarget, ID2D1SolidColorBrush)> {
         let props = D2D1_RENDER_TARGET_PROPERTIES {
-            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            // A hardware target copies the pixels to the graphics card and back for every string: several ms each on
+            // some GPUs. These are short strings on a GDI bitmap: the processor draws them at once.
+            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
             pixelFormat: D2D1_PIXEL_FORMAT {
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,
                 alphaMode: alpha_mode,
@@ -276,7 +280,95 @@ impl Drop for Kept {
     }
 }
 
+/// How many drawn strings are kept, and the largest one worth keeping (pixels).
+const MAX_CACHED_TEXTS: usize = 64;
+const MAX_CACHED_AREA: i32 = 400 * 100;
+
+/// Everything the look of a string depends on, except where it goes.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct TextKey {
+    format: FormatKey,
+    text: Vec<u16>,
+    color: u32,
+    no_clip: bool,
+    size: (i32, i32),
+    at: [i32; 4], // the layout box within the clip box
+}
+
+/// A string drawn on a transparent bitmap, ready to be blended.
+struct Drawn {
+    dc: HDC,
+    bmp: HBITMAP,
+    old: HGDIOBJ,
+    used: u64,
+}
+
+impl Drop for Drawn {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.old);
+            DeleteObject(self.bmp);
+            DeleteDC(self.dc);
+        }
+    }
+}
+
+impl Drawn {
+    unsafe fn new(w: i32, h: i32) -> Option<Self> {
+        unsafe {
+            let dc = CreateCompatibleDC(null_mut());
+            if dc.is_null() {
+                return None;
+            }
+            let mut bmi: BITMAPINFO = zeroed();
+            bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+            (bmi.bmiHeader.biWidth, bmi.bmiHeader.biHeight) = (w, -h);
+            (bmi.bmiHeader.biPlanes, bmi.bmiHeader.biBitCount) = (1, 32);
+            let mut bits = null_mut();
+            let bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0); // starts transparent
+            if bmp.is_null() {
+                DeleteDC(dc);
+                return None;
+            }
+            let old = SelectObject(dc, bmp);
+            Some(Self { dc, bmp, old, used: 0 })
+        }
+    }
+
+    unsafe fn blend(&self, dc: HDC, x: i32, y: i32, (w, h): (i32, i32)) -> bool {
+        let how = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
+        unsafe { AlphaBlend(dc, x, y, w, h, self.dc, 0, 0, w, h, how) != 0 }
+    }
+}
+
+/// The strings drawn last. A bar draws the same dozen again on every frame.
+#[derive(Default)]
+struct Texts {
+    map: HashMap<TextKey, Drawn>,
+    clock: u64,
+}
+
+impl Texts {
+    fn get(&mut self, key: &TextKey) -> Option<&Drawn> {
+        self.clock += 1;
+        let d = self.map.get_mut(key)?;
+        d.used = self.clock;
+        Some(d)
+    }
+
+    fn put(&mut self, key: TextKey, mut d: Drawn) {
+        if self.map.len() >= MAX_CACHED_TEXTS
+            && let Some(oldest) = self.map.iter().min_by_key(|(_, d)| d.used).map(|(k, _)| k.clone())
+        {
+            self.map.remove(&oldest); // a clock with seconds must not push out the strings that stay
+        }
+        d.used = self.clock;
+        self.map.insert(key, d);
+    }
+}
+
 thread_local! {
+    static TEXTS: RefCell<Texts> = RefCell::new(Texts::default());
     static ENGINE: RefCell<Kept> = const { RefCell::new(Kept(None)) };
     static PREMULTIPLIED: Cell<bool> = const { Cell::new(false) };
 }
@@ -384,7 +476,28 @@ pub unsafe fn draw_text_clipped(
     };
     let opts = draw_options(parsed.no_clip);
 
-    let ok = with_engine(|slot| {
+    // On a translucent surface the text has its own alpha: drawn once, then blended wherever it is asked for again.
+    let size = (clip.right - clip.left, clip.bottom - clip.top);
+    let keep = (premul && size.0.saturating_mul(size.1) <= MAX_CACHED_AREA).then(|| TextKey {
+        format: key.clone(),
+        text: utf16.clone(),
+        color,
+        no_clip: parsed.no_clip,
+        size,
+        at: [r.left - clip.left, r.top - clip.top, r.right - clip.left, r.bottom - clip.top],
+    });
+    if let Some(k) = &keep
+        && TEXTS.with_borrow_mut(|t| t.get(k).is_some_and(|d| unsafe { d.blend(dc, clip.left, clip.top, size) }))
+    {
+        return true;
+    }
+    let fresh = keep.is_some().then(|| unsafe { Drawn::new(size.0, size.1) }).flatten();
+    let (to, wrc) = match &fresh {
+        Some(d) => (d.dc, WRECT { left: 0, top: 0, right: size.0, bottom: size.1 }),
+        None => (dc, wrc),
+    };
+
+    let mut ok = with_engine(|slot| {
         let Some(eng) = slot.as_mut() else {
             return false;
         };
@@ -401,7 +514,7 @@ pub unsafe fn draw_text_clipped(
         } else {
             (&eng.rt_opaque, &eng.brush_opaque)
         };
-        if unsafe { rt.BindDC(WHDC(dc as _), &wrc) }.is_err() {
+        if unsafe { rt.BindDC(WHDC(to as _), &wrc) }.is_err() {
             *slot = None;
             return false;
         }
@@ -416,6 +529,12 @@ pub unsafe fn draw_text_clipped(
         }
         true
     });
+    if ok && let (Some(d), Some(k)) = (fresh, keep) {
+        ok = unsafe { d.blend(dc, clip.left, clip.top, size) };
+        if ok {
+            TEXTS.with_borrow_mut(|t| t.put(k, d));
+        }
+    }
 
     if !ok {
         unsafe { gdi_fallback(dc, text, r, color, flags) };
@@ -521,6 +640,75 @@ pub unsafe fn measure_text(dc: HDC, text: &str, max_w: i32, flags: u32) -> (i32,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A 240 x 40 bitmap filled with `fill`, drawn on by `f`, as pixels.
+    unsafe fn canvas(fill: u32, f: impl FnOnce(HDC)) -> Vec<u32> {
+        use windows_sys::Win32::Graphics::Gdi::{BITMAP, CreateFontW, GdiFlush};
+        unsafe {
+            let d = Drawn::new(240, 40).unwrap();
+            let mut b: BITMAP = zeroed();
+            GetObjectW(d.bmp, size_of::<BITMAP>() as i32, &mut b as *mut _ as *mut c_void);
+            let px = std::slice::from_raw_parts_mut(b.bmBits as *mut u32, 240 * 40);
+            px.fill(fill);
+            let face: Vec<u16> = "Segoe UI".encode_utf16().chain([0]).collect();
+            let font = CreateFontW(-20, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+            let old = SelectObject(d.dc, font);
+            f(d.dc);
+            GdiFlush();
+            SelectObject(d.dc, old);
+            DeleteObject(font);
+            px.to_vec()
+        }
+    }
+
+    #[test]
+    fn a_kept_text_looks_like_a_fresh_one() {
+        let _p = premultiplied_scope(true);
+        let flags = FLAG_CENTER | FLAG_VCENTER | FLAG_SINGLELINE | FLAG_END_ELLIPSIS;
+        let r = RECT { left: 7, top: 3, right: 220, bottom: 37 };
+        for text in ["12:34:56", "Очень длинный заголовок окна, который не помещается"] {
+            for bg in [0x0010_1010, 0xFF40_3020] {
+                TEXTS.with_borrow_mut(|t| t.map.clear());
+                let draw = |dc| assert!(unsafe { draw_text(dc, text, r, 0x00C0_E0FF, flags) });
+                let first = unsafe { canvas(bg, draw) };
+                assert_eq!(TEXTS.with_borrow(|t| t.map.len()), 1);
+                let again = unsafe { canvas(bg, draw) };
+                assert!(first == again && first.iter().any(|&p| p != bg));
+                // against Direct2D drawing on the surface itself: at most a rounding step apart
+                let direct = unsafe { canvas(bg, |dc| {
+                    let spec = active_font(dc).unwrap();
+                    with_engine(|slot| {
+                        let eng = slot.as_mut().unwrap();
+                        let fmt = eng.format(FormatKey::new(spec, parse_flags(flags))).unwrap().clone();
+                        let (rt, br) = (eng.rt_alpha.as_ref().unwrap(), eng.brush_alpha.as_ref().unwrap());
+                        let (cr, cg, cb) = colorref_to_rgb(0x00C0_E0FF);
+                        rt.BindDC(WHDC(dc as _), &WRECT { left: r.left, top: r.top, right: r.right, bottom: r.bottom }).unwrap();
+                        rt.BeginDraw();
+                        br.SetColor(&D2D1_COLOR_F { r: cr, g: cg, b: cb, a: 1.0 });
+                        let dr = D2D_RECT_F { left: 0.0, top: 0.0, right: (r.right - r.left) as f32, bottom: (r.bottom - r.top) as f32 };
+                        rt.DrawText(&text.encode_utf16().collect::<Vec<_>>(), &fmt, &dr, br, draw_options(false), DWRITE_MEASURING_MODE_NATURAL);
+                        rt.EndDraw(None, None).unwrap();
+                    });
+                }) };
+                let far = first.iter().zip(&direct).flat_map(|(a, b)| a.to_le_bytes().into_iter().zip(b.to_le_bytes())).map(|(a, b)| a.abs_diff(b)).max();
+                assert!(far <= Some(2), "{text}: {far:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn kept_texts_stay_few_and_keep_the_ones_in_use() {
+        let _p = premultiplied_scope(true);
+        let r = RECT { left: 0, top: 0, right: 100, bottom: 30 };
+        unsafe { canvas(0, |dc| for i in 0..200 {
+            draw_text(dc, "stays", r, 0xFFFFFF, FLAG_SINGLELINE);
+            draw_text(dc, &i.to_string(), r, 0xFFFFFF, FLAG_SINGLELINE);
+        }) };
+        TEXTS.with_borrow(|t| {
+            assert_eq!(t.map.len(), MAX_CACHED_TEXTS);
+            assert!(t.map.keys().any(|k| k.text == "stays".encode_utf16().collect::<Vec<_>>()));
+        });
+    }
 
     #[test]
     fn optical_face_switches_to_display_at_large_sizes() {
