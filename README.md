@@ -1,3 +1,5 @@
+> **This is a fork** with a few taskbar fixes for two monitors with different scaling: see [FIXES.md](FIXES.md). The original project is [HuhDept/WinRust](https://github.com/HuhDept/WinRust).
+
 <p align="center"><img src="assets/logo.svg" alt="WinRust" width="120"></p>
 
 <h1 align="center">WinRust</h1>

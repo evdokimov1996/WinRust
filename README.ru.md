@@ -1,3 +1,5 @@
+> **Это форк** с исправлениями панели задач для двух мониторов с разным масштабом: см. [FIXES.md](FIXES.md). Исходный проект: [HuhDept/WinRust](https://github.com/HuhDept/WinRust).
+
 <p align="center"><img src="assets/logo.svg" alt="WinRust" width="120"></p>
 
 <h1 align="center">WinRust</h1>
